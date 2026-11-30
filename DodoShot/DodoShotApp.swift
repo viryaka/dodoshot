@@ -140,7 +140,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         popover.contentSize = NSSize(width: 300, height: 400)
         popover.behavior = .transient
         popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: MenuBarView())
+        popover.contentViewController = NSHostingController(rootView: MenuBarView(openSettings: { [weak self] in
+            self?.openSettingsWindow()
+        }))
 
         // Create right-click menu
         let menu = NSMenu()

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct MenuBarView: View {
+    var openSettings: () -> Void = {}
     @ObservedObject private var captureService = ScreenCaptureService.shared
 
     var body: some View {
@@ -280,15 +281,6 @@ struct MenuBarView: View {
         NSApp.sendAction(#selector(AppDelegate.closePopover), to: nil, from: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             ScreenCaptureService.shared.startScrollingCapture()
-        }
-    }
-
-    private func openSettings() {
-        NSApp.sendAction(#selector(AppDelegate.closePopover), to: nil, from: nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            if let appDelegate = NSApp.delegate as? AppDelegate {
-                appDelegate.openSettingsWindow()
-            }
         }
     }
 

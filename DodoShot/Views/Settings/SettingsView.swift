@@ -830,7 +830,7 @@ struct AboutTab: View {
                 Text("DodoShot")
                     .font(.system(size: 28, weight: .bold))
 
-                Text(L10n.Settings.version("1.2.1"))
+                Text(L10n.Settings.version(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 12)

@@ -165,6 +165,17 @@ enum L10n {
         static let step3 = "permissions.step3".localized
     }
 
+    // MARK: - Scrolling Capture
+    enum Scrolling {
+        static let title = "scrolling.title".localized
+        static let instruction = "scrolling.instruction".localized
+        static func framesCaptured(_ count: Int) -> String { "scrolling.framesCaptured".localized(count) }
+        static let capture = "scrolling.capture".localized
+        static let done = "scrolling.done".localized
+        static let cancel = "scrolling.cancel".localized
+        static let pressEscEnter = "scrolling.pressEscEnter".localized
+    }
+
     // MARK: - Window Selection
     enum WindowSelection {
         static let title = "windowSelection.title".localized

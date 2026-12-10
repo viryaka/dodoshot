@@ -40,7 +40,7 @@ class AnnotationEditorWindowController {
         }
     }
 
-    func showEditor(for screenshot: Screenshot, onSave: @escaping (Screenshot) -> Void) {
+    func showEditor(for screenshot: Screenshot, closeExisting: Bool = true, onSave: @escaping (Screenshot) -> Void) {
         // Copy all data we need as local variables - no references to screenshot after this
         let screenshotId = screenshot.id
         let pngDataCopy = Data(screenshot.pngData)  // Force a copy
@@ -51,14 +51,16 @@ class AnnotationEditorWindowController {
         let extractedTextCopy = screenshot.extractedText
         let aiDescriptionCopy = screenshot.aiDescription
 
-        // Close any existing windows first
-        for (windowId, existingWindow) in openWindows {
-            existingWindow.delegate = nil  // Remove delegate first
-            existingWindow.contentView = nil
-            existingWindow.close()
-            windowDelegates.removeValue(forKey: windowId)
+        // Close any existing windows first when requested
+        if closeExisting {
+            for (windowId, existingWindow) in openWindows {
+                existingWindow.delegate = nil  // Remove delegate first
+                existingWindow.contentView = nil
+                existingWindow.close()
+                windowDelegates.removeValue(forKey: windowId)
+            }
+            openWindows.removeAll()
         }
-        openWindows.removeAll()
 
         // Create the editor view with copied data
         let editorView = AnnotationEditorView(

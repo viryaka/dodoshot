@@ -145,6 +145,15 @@
 "permissions.step2" = "2. Click \"Show in Finder\" and drag the app back";
 "permissions.step3" = "3. Restart DodoShot";
 
+// MARK: - Scrolling Capture
+"scrolling.title" = "Scrolling capture";
+"scrolling.instruction" = "Scroll in the window behind, then click capture for each section";
+"scrolling.framesCaptured" = "%d frames captured";
+"scrolling.capture" = "Capture";
+"scrolling.done" = "Done";
+"scrolling.cancel" = "Cancel";
+"scrolling.pressEscEnter" = "ESC / Enter work while this panel is focused";
+
 // MARK: - Window Selection
 "windowSelection.title" = "Select a window to capture";
 "windowSelection.scrollingTitle" = "Select window for scrolling capture";

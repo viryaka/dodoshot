@@ -3,6 +3,7 @@ import AppKit
 import CoreGraphics
 
 /// Service for capturing scrolling content by stitching multiple screenshots
+@MainActor
 class ScrollingCaptureService: ObservableObject {
     static let shared = ScrollingCaptureService()
 
@@ -11,11 +12,13 @@ class ScrollingCaptureService: ObservableObject {
     @Published var progress: CGFloat = 0
 
     private var scrollWindow: NSWindow?
+    private var controlWindow: ScrollingCaptureWindow?
     private var targetWindow: WindowInfo?
     private var captureTimer: Timer?
     private var lastScrollPosition: CGFloat = 0
     private var scrollDirection: ScrollDirection = .down
     private var onComplete: ((NSImage?) -> Void)?
+    private var keyboardMonitor: Any?
 
     enum ScrollDirection {
         case down
@@ -36,8 +39,8 @@ class ScrollingCaptureService: ObservableObject {
         self.targetWindow = window
         self.scrollDirection = direction
         self.onComplete = completion
-
-        // Show the scrolling capture overlay
+        // Show the scrolling capture overlay first: if the session aborts while setting up,
+        // no keyboard monitor is left registered behind.
         showScrollingOverlay(for: window)
     }
 
@@ -54,8 +57,11 @@ class ScrollingCaptureService: ObservableObject {
     /// Finish capture and stitch images
     func finishCapture() {
         isCapturing = false
+        removeKeyboardMonitor()
         scrollWindow?.close()
         scrollWindow = nil
+        controlWindow?.close()
+        controlWindow = nil
         captureTimer?.invalidate()
         captureTimer = nil
 
@@ -75,8 +81,11 @@ class ScrollingCaptureService: ObservableObject {
     /// Cancel the capture
     func cancelCapture() {
         isCapturing = false
+        removeKeyboardMonitor()
         scrollWindow?.close()
         scrollWindow = nil
+        controlWindow?.close()
+        controlWindow = nil
         captureTimer?.invalidate()
         captureTimer = nil
         capturedFrames = []
@@ -87,31 +96,45 @@ class ScrollingCaptureService: ObservableObject {
 
     // MARK: - Private Methods
 
+    private func removeKeyboardMonitor() {
+        if let keyboardMonitor {
+            NSEvent.removeMonitor(keyboardMonitor)
+            self.keyboardMonitor = nil
+        }
+    }
+
     private func showScrollingOverlay(for window: WindowInfo) {
         let windowFrame = window.frame
 
-        // Get screen for proper coordinate conversion
-        guard let screen = NSScreen.screens.first(where: { screen in
-            screen.frame.intersects(windowFrame)
-        }) ?? NSScreen.main else {
+        // Both screen and CGWindow frames must use CG's top-down global coordinates here.
+        guard let screen = NSScreen.screens.max(by: { lhs, rhs in
+            let lhsIntersection = ScreenCaptureService.cgFrame(for: lhs).intersection(windowFrame)
+            let rhsIntersection = ScreenCaptureService.cgFrame(for: rhs).intersection(windowFrame)
+            let lhsArea = max(0, lhsIntersection.width) * max(0, lhsIntersection.height)
+            let rhsArea = max(0, rhsIntersection.width) * max(0, rhsIntersection.height)
+            return lhsArea < rhsArea
+        }) else {
+            cancelCapture()
+            return
+        }
+        let cgScreenFrame = ScreenCaptureService.cgFrame(for: screen)
+        let targetScreenFrame = windowFrame.intersection(cgScreenFrame)
+        guard !targetScreenFrame.isNull, !targetScreenFrame.isEmpty else {
             cancelCapture()
             return
         }
 
-        // Convert to screen coordinates (flip Y)
-        let screenHeight = screen.frame.height
-        let flippedY = screenHeight - windowFrame.origin.y - windowFrame.height
+        // Convert the on-screen portion from CG top-down into AppKit bottom-up coordinates.
+        let topDownY = ScreenCaptureService.primaryScreenHeight - screen.frame.maxY
+        let localY = targetScreenFrame.minY - topDownY
         let overlayFrame = CGRect(
-            x: windowFrame.origin.x,
-            y: flippedY,
-            width: windowFrame.width,
-            height: windowFrame.height
+            x: targetScreenFrame.minX,
+            y: screen.frame.maxY - localY - targetScreenFrame.height,
+            width: targetScreenFrame.width,
+            height: targetScreenFrame.height
         )
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-
-            let overlayWindow = ScrollingCaptureWindow(
+        let overlayWindow = ScrollingCaptureWindow(
                 contentRect: overlayFrame,
                 styleMask: [.borderless],
                 backing: .buffered,
@@ -119,30 +142,86 @@ class ScrollingCaptureService: ObservableObject {
             )
 
             overlayWindow.level = .floating
+            overlayWindow.hidesOnDeactivate = false
+            overlayWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             overlayWindow.backgroundColor = .clear
             overlayWindow.isOpaque = false
             overlayWindow.hasShadow = false
-            overlayWindow.ignoresMouseEvents = false
+            overlayWindow.ignoresMouseEvents = true
             overlayWindow.isReleasedWhenClosed = false
-            overlayWindow.onEscape = { [weak self] in
-                self?.cancelCapture()
-            }
-            overlayWindow.onEnter = { [weak self] in
-                self?.finishCapture()
-            }
+            overlayWindow.contentView = NSHostingView(rootView: ScrollingCaptureOverlayView())
+            overlayWindow.orderFront(nil)
 
-            let overlayView = ScrollingCaptureOverlayView(
-                service: self,
-                windowTitle: window.title ?? window.ownerName ?? "Window"
+            let controlsView = ScrollingCaptureControlsView(service: self)
+            let controlsHost = NSHostingView(rootView: controlsView)
+            controlsHost.layoutSubtreeIfNeeded()
+            let fittingSize = controlsHost.fittingSize
+            let visibleFrame = screen.visibleFrame
+            let minimumWidth = ScrollingCaptureControlsView.contentWidth + 40
+            let desiredSize = NSSize(
+                width: fittingSize.width > 0 ? max(fittingSize.width, minimumWidth) : minimumWidth,
+                height: fittingSize.height > 0 ? fittingSize.height : 320
             )
-            overlayWindow.contentView = NSHostingView(rootView: overlayView)
-            overlayWindow.makeKeyAndOrderFront(nil)
+            let controlSize = NSSize(
+                width: min(desiredSize.width, visibleFrame.width),
+                height: min(desiredSize.height, visibleFrame.height)
+            )
+            let controlX = min(max(overlayFrame.midX - controlSize.width / 2, visibleFrame.minX), visibleFrame.maxX - controlSize.width)
+            let controlY = min(max(overlayFrame.minY + 20, visibleFrame.minY), visibleFrame.maxY - controlSize.height)
+            let controlFrame = CGRect(origin: CGPoint(x: controlX, y: controlY), size: controlSize)
+            let controlWindow = ScrollingCaptureWindow(
+                contentRect: controlFrame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            controlWindow.level = .floating
+            controlWindow.hidesOnDeactivate = false
+            controlWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            controlWindow.becomesKeyOnlyIfNeeded = false
+            controlWindow.backgroundColor = .clear
+            controlWindow.isOpaque = false
+            controlWindow.hasShadow = false
+            controlWindow.isReleasedWhenClosed = false
+            // Let the user drag the control panel out of the way of the content being captured.
+            controlWindow.isMovableByWindowBackground = true
+            controlWindow.onEscape = { [weak self] in self?.cancelCapture() }
+            controlWindow.onEnter = { [weak self] in self?.finishCapture() }
+            controlWindow.contentView = controlsHost
+            controlWindow.makeKeyAndOrderFront(nil)
+            controlWindow.makeKey()
 
             self.scrollWindow = overlayWindow
+            self.controlWindow = controlWindow
 
-            // Capture first frame immediately
-            self.captureCurrentFrame()
-        }
+            // Local monitors only see events delivered to DodoShot, so this is a convenience for
+            // the focused control panel; the panel buttons remain the primary path.
+            removeKeyboardMonitor()
+            keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self else { return event }
+                // Assume the main actor and report a plain Bool so no AppKit object (NSEvent is
+                // not Sendable) crosses the isolation boundary of this closure's result.
+                let handled = MainActor.assumeIsolated { () -> Bool in
+                    guard event.window?.windowNumber == self.controlWindow?.windowNumber,
+                          self.isCapturing else { return false }
+                    switch event.keyCode {
+                    case 53:
+                        self.cancelCapture()
+                        return true
+                    case 36:
+                        // Mirrors the Done button, which stays disabled without frames.
+                        guard !self.capturedFrames.isEmpty else { return true }
+                        self.finishCapture()
+                        return true
+                    default:
+                        return false
+                    }
+                }
+                return handled ? nil : event
+            }
+
+            // The capture API targets the selected window ID, so the overlay is not included.
+            captureCurrentFrame()
     }
 
     private func captureWindowFrame(_ window: WindowInfo) -> NSImage? {
@@ -311,100 +390,108 @@ class ScrollingCaptureService: ObservableObject {
 import SwiftUI
 
 struct ScrollingCaptureOverlayView: View {
+    var body: some View {
+        Color.black.opacity(0.3)
+    }
+}
+
+struct ScrollingCaptureControlsView: View {
     @ObservedObject var service: ScrollingCaptureService
-    let windowTitle: String
+
+    /// Fixed content width. The panel is sized to this width so nothing is compressed.
+    static let contentWidth: CGFloat = 520
 
     var body: some View {
-        ZStack {
-            // Semi-transparent background
-            Color.black.opacity(0.3)
-
-            VStack(spacing: 16) {
-                // Header
-                HStack {
-                    Image(systemName: "scroll")
-                        .font(.system(size: 24))
-                    Text("Scrolling capture")
-                        .font(.headline)
-                }
-                .foregroundColor(.white)
-
-                Text("Scroll in the window behind, then click capture for each section")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.8))
-                    .multilineTextAlignment(.center)
-
-                // Progress indicator
-                VStack(spacing: 8) {
-                    Text("\(service.capturedFrames.count) frames captured")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.white)
-
-                    ProgressView(value: service.progress)
-                        .progressViewStyle(LinearProgressViewStyle(tint: .orange))
-                        .frame(width: 200)
-                }
-
-                // Action buttons
-                HStack(spacing: 12) {
-                    Button(action: { service.captureCurrentFrame() }) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "camera.fill")
-                            Text("Capture")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color.orange)
-                        .foregroundColor(.white)
-                        .cornerRadius(8)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button(action: { service.finishCapture() }) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark")
-                            Text("Done")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color.green)
-                        .foregroundColor(.white)
-                        .cornerRadius(8)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(service.capturedFrames.isEmpty)
-
-                    Button(action: { service.cancelCapture() }) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "xmark")
-                            Text("Cancel")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color.red.opacity(0.8))
-                        .foregroundColor(.white)
-                        .cornerRadius(8)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                // Instructions
-                Text("Press ESC to cancel • Press Enter when done")
-                    .font(.caption2)
-                    .foregroundColor(.white.opacity(0.6))
+        VStack(spacing: 14) {
+            // Header
+            HStack(spacing: 8) {
+                Image(systemName: "scroll")
+                    .font(.system(size: 20))
+                Text(L10n.Scrolling.title)
+                    .font(.headline)
+                    .lineLimit(1)
             }
-            .padding(24)
-            .background(
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(Color.black.opacity(0.7))
-                    .shadow(radius: 10)
-            )
+            .foregroundColor(.white)
+
+            Text(L10n.Scrolling.instruction)
+                .font(.caption)
+                .foregroundColor(.white.opacity(0.8))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(spacing: 8) {
+                Text(L10n.Scrolling.framesCaptured(service.capturedFrames.count))
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+
+                ProgressView(value: service.progress)
+                    .progressViewStyle(LinearProgressViewStyle(tint: .orange))
+                    .frame(width: 200)
+            }
+
+            // Action buttons. A fixed width per button keeps short labels (Cancel) and
+            // long labels from being squeezed into an ellipsis by the HStack layout.
+            HStack(spacing: 12) {
+                ControlButton(title: L10n.Scrolling.capture, icon: "camera.fill", color: .orange) {
+                    service.captureCurrentFrame()
+                }
+
+                ControlButton(title: L10n.Scrolling.done, icon: "checkmark", color: .green) {
+                    service.finishCapture()
+                }
+                .disabled(service.capturedFrames.isEmpty)
+
+                ControlButton(title: L10n.Scrolling.cancel, icon: "xmark", color: .red.opacity(0.8)) {
+                    service.cancelCapture()
+                }
+            }
+
+            Text(L10n.Scrolling.pressEscEnter)
+                .font(.caption2)
+                .foregroundColor(.white.opacity(0.6))
+                .lineLimit(1)
         }
+        .frame(width: Self.contentWidth)
+        .padding(20)
+        .background(
+            RoundedRectangle(cornerRadius: 16)
+                .fill(Color.black.opacity(0.8))
+                .shadow(radius: 10)
+        )
+    }
+}
+
+private struct ControlButton: View {
+    let title: String
+    let icon: String
+    let color: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .frame(minWidth: 130)
+            .background(color)
+            .foregroundColor(.white)
+            .cornerRadius(8)
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
     }
 }
 
 // MARK: - Scrolling Capture Window (handles ESC key properly)
-class ScrollingCaptureWindow: NSWindow {
+class ScrollingCaptureWindow: NSPanel {
     var onEscape: (() -> Void)?
     var onEnter: (() -> Void)?
 

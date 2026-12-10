@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Combine
+import QuartzCore
 
 @MainActor
 class ScreenCaptureService: ObservableObject {
@@ -17,7 +18,7 @@ class ScreenCaptureService: ObservableObject {
     // MARK: - Public Methods
 
     func startCapture(type: CaptureType) {
-        isCapturing = true
+        guard beginCapture() else { return }
 
         switch type {
         case .area:
@@ -34,14 +35,14 @@ class ScreenCaptureService: ObservableObject {
     }
 
     func startScrollingCapture() {
-        isCapturing = true
+        guard beginCapture() else { return }
 
         // Get windows using CGWindowList API (no permission dialog)
         let windows = WindowInfo.getVisibleWindows()
 
         if windows.isEmpty {
             print("No windows found for scrolling capture")
-            isCapturing = false
+            endCapture()
             return
         }
 
@@ -87,7 +88,7 @@ class ScreenCaptureService: ObservableObject {
 
     /// Start a timed fullscreen capture after a delay (useful for capturing menus/dropdowns)
     func startTimedCapture(delay: Double) {
-        isCapturing = true
+        guard beginCapture() else { return }
 
         // Show a countdown notification
         showTimedCaptureCountdown(seconds: Int(delay))
@@ -138,10 +139,10 @@ class ScreenCaptureService: ObservableObject {
 
     /// Start OCR capture - select an area and extract text
     func startOCRCapture() {
-        isCapturing = true
+        guard beginCapture() else { return }
 
         guard let screen = NSScreen.main else {
-            isCapturing = false
+            endCapture()
             return
         }
 
@@ -169,30 +170,27 @@ class ScreenCaptureService: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self = self else { return }
 
-            // Convert to global display coordinates
-            // Both SwiftUI and CGWindowListCreateImage use top-left origin with Y increasing downward
-            let screenRect = CGRect(
-                x: rect.origin.x + screen.frame.origin.x,
-                y: rect.origin.y + screen.frame.origin.y,
-                width: rect.width,
-                height: rect.height
-            )
+            let restoreWindows = self.hideApplicationWindowsForCapture()
+            CATransaction.flush()
+
+            // Convert the top-down local selection rect to CGWindowList global coordinates.
+            let screenRect = captureRect(for: rect, on: screen)
 
             guard let cgImage = CGWindowListCreateImage(
                 screenRect,
-                .optionOnScreenBelowWindow,
+                .optionOnScreenOnly,
                 kCGNullWindowID,
                 [.bestResolution]
             ) else {
-                self.isCapturing = false
-                self.closeCaptureWindows()
+                restoreWindows()
+                self.endCapture()
                 return
             }
 
+            restoreWindows()
             // Use rect.size (points) not cgImage size (pixels) for correct Retina display
             let nsImage = NSImage(cgImage: cgImage, size: rect.size)
-            self.closeCaptureWindows()
-            self.isCapturing = false
+            self.endCapture()
 
             // Perform OCR
             OCRService.shared.extractText(from: nsImage) { result in
@@ -279,6 +277,10 @@ class ScreenCaptureService: ObservableObject {
 
         // Get all screens for multi-monitor support
         let screens = NSScreen.screens
+        guard !screens.isEmpty else {
+            endCapture()
+            return
+        }
 
         // Create overlay windows for each screen
         for screen in screens {
@@ -330,6 +332,9 @@ class ScreenCaptureService: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self = self else { return }
 
+            let restoreWindows = self.hideApplicationWindowsForCapture()
+            CATransaction.flush()
+
             // Log the input rect and screen info for debugging
             let scaleFactor = screen.backingScaleFactor
             NSLog("[ScreenCaptureService] captureArea - input rect: %@, screen: %@, scaleFactor: %.1f",
@@ -343,46 +348,33 @@ class ScreenCaptureService: ObservableObject {
                 height: round(rect.height)
             )
 
-            // The rect from SwiftUI is in the window's coordinate space where:
-            // - Origin (0,0) is at TOP-LEFT of the window
-            // - Y increases downward
-            //
-            // CGWindowListCreateImage expects global display coordinates where:
-            // - Origin (0,0) is at TOP-LEFT of the main display
-            // - Y increases downward
-            //
-            // Since our capture window covers the entire screen starting at screen.frame.origin,
-            // we just need to add the screen's origin to convert to global coordinates.
-            // No Y-flip needed because both coordinate systems have Y increasing downward.
-            let screenRect = CGRect(
-                x: roundedRect.origin.x + screen.frame.origin.x,
-                y: roundedRect.origin.y + screen.frame.origin.y,
-                width: roundedRect.width,
-                height: roundedRect.height
-            )
+            // The selection rect is top-down local to the screen. Convert its origin from
+            // AppKit's bottom-up global coordinates to CGWindowList's top-down coordinates.
+            let screenRect = captureRect(for: roundedRect, on: screen)
 
             NSLog("[ScreenCaptureService] captureArea - screenRect for capture: %@", NSStringFromRect(screenRect))
 
             // Use CGWindowListCreateImage for capture
             guard let cgImage = CGWindowListCreateImage(
                 screenRect,
-                .optionOnScreenBelowWindow,
+                .optionOnScreenOnly,
                 kCGNullWindowID,
                 [.bestResolution]
             ) else {
                 NSLog("[ScreenCaptureService] captureArea - CGWindowListCreateImage failed")
-                self.isCapturing = false
-                self.closeCaptureWindows()
+                restoreWindows()
+                self.endCapture()
                 return
             }
 
+            restoreWindows()
             NSLog("[ScreenCaptureService] captureArea - cgImage size: %d x %d, expected points: %.0f x %.0f",
                   cgImage.width, cgImage.height, roundedRect.width, roundedRect.height)
 
             // Create NSImage with the rounded rect size (in points)
             // The cgImage contains high-res pixels, NSImage size is in points
             let nsImage = NSImage(cgImage: cgImage, size: roundedRect.size)
-            self.closeCaptureWindows()
+            self.endCapture()
             self.completeCapture(image: nsImage, type: .area)
         }
     }
@@ -395,7 +387,7 @@ class ScreenCaptureService: ObservableObject {
 
         if windows.isEmpty {
             print("No windows found for capture")
-            isCapturing = false
+            endCapture()
             return
         }
 
@@ -406,27 +398,35 @@ class ScreenCaptureService: ObservableObject {
             // Fallback to first window if all are DodoShot windows
             captureWindow(firstWindow)
         } else {
-            isCapturing = false
+            endCapture()
         }
     }
 
     private func showWindowPicker(windows: [WindowInfo]) {
-        guard let screen = NSScreen.main else { return }
+        for screen in NSScreen.screens {
+            let window = createCaptureOverlayWindow(for: screen)
+            let contentView = WindowSelectionView(
+                windows: windows,
+                screen: screen,
+                onSelect: { [weak self] selectedWindow in
+                    self?.captureWindow(selectedWindow)
+                },
+                onCancel: { [weak self] in
+                    self?.cancelCapture()
+                }
+            )
 
-        let window = createCaptureOverlayWindow(for: screen)
-        let contentView = WindowSelectionView(
-            windows: windows,
-            onSelect: { [weak self] selectedWindow in
-                self?.captureWindow(selectedWindow)
-            },
-            onCancel: { [weak self] in
-                self?.cancelCapture()
-            }
-        )
+            let hostingView = NSHostingView(rootView: contentView)
+            hostingView.wantsLayer = true
+            hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+            window.contentView = hostingView
+            window.makeKeyAndOrderFront(nil)
+            captureWindows.append(window)
+        }
 
-        window.contentView = NSHostingView(rootView: contentView)
-        window.makeKeyAndOrderFront(nil)
-        captureWindows.append(window)
+        if captureWindows.isEmpty {
+            endCapture()
+        }
     }
 
     private func captureWindow(_ windowInfo: WindowInfo) {
@@ -438,7 +438,7 @@ class ScreenCaptureService: ObservableObject {
             windowInfo.windowID,
             [.bestResolution, .boundsIgnoreFraming]
         ) else {
-            isCapturing = false
+            endCapture()
             return
         }
 
@@ -450,23 +450,31 @@ class ScreenCaptureService: ObservableObject {
     // MARK: - Scrolling Capture
 
     private func showWindowPickerForScrolling(windows: [WindowInfo]) {
-        guard let screen = NSScreen.main else { return }
+        for screen in NSScreen.screens {
+            let window = createCaptureOverlayWindow(for: screen)
+            let contentView = WindowSelectionView(
+                windows: windows,
+                screen: screen,
+                onSelect: { [weak self] selectedWindow in
+                    self?.startScrollingCaptureForWindow(selectedWindow)
+                },
+                onCancel: { [weak self] in
+                    self?.cancelCapture()
+                },
+                title: L10n.WindowSelection.scrollingTitle + " • " + L10n.WindowSelection.escToCancel
+            )
 
-        let window = createCaptureOverlayWindow(for: screen)
-        let contentView = WindowSelectionView(
-            windows: windows,
-            onSelect: { [weak self] selectedWindow in
-                self?.startScrollingCaptureForWindow(selectedWindow)
-            },
-            onCancel: { [weak self] in
-                self?.cancelCapture()
-            },
-            title: "Select window for scrolling capture"
-        )
+            let hostingView = NSHostingView(rootView: contentView)
+            hostingView.wantsLayer = true
+            hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+            window.contentView = hostingView
+            window.makeKeyAndOrderFront(nil)
+            captureWindows.append(window)
+        }
 
-        window.contentView = NSHostingView(rootView: contentView)
-        window.makeKeyAndOrderFront(nil)
-        captureWindows.append(window)
+        if captureWindows.isEmpty {
+            endCapture()
+        }
     }
 
     private func startScrollingCaptureForWindow(_ windowInfo: WindowInfo) {
@@ -474,7 +482,7 @@ class ScreenCaptureService: ObservableObject {
 
         ScrollingCaptureService.shared.startScrollingCapture(for: windowInfo) { [weak self] image in
             guard let self = self, let image = image else {
-                self?.isCapturing = false
+                self?.endCapture()
                 return
             }
 
@@ -486,25 +494,32 @@ class ScreenCaptureService: ObservableObject {
 
     private func captureFullscreen() {
         guard let screen = NSScreen.main else {
-            isCapturing = false
+            endCapture()
             return
         }
 
         // Small delay to ensure menu bar closes
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self = self else { return }
+            let restoreWindows = self.hideApplicationWindowsForCapture()
+            CATransaction.flush()
+
+            let screenRect = ScreenCaptureService.cgFrame(for: screen)
             guard let cgImage = CGWindowListCreateImage(
-                screen.frame,
+                screenRect,
                 .optionOnScreenOnly,
                 kCGNullWindowID,
                 [.bestResolution]
             ) else {
-                self?.isCapturing = false
+                restoreWindows()
+                self.endCapture()
                 return
             }
 
+            restoreWindows()
             // Use screen.frame.size (points) not cgImage size (pixels) for correct Retina display
             let nsImage = NSImage(cgImage: cgImage, size: screen.frame.size)
-            self?.completeCapture(image: nsImage, type: .fullscreen)
+            self.completeCapture(image: nsImage, type: .fullscreen)
         }
     }
 
@@ -519,7 +534,7 @@ class ScreenCaptureService: ObservableObject {
               let bitmap = NSBitmapImageRep(data: tiffData),
               let pngData = bitmap.representation(using: .png, properties: [:]) else {
             NSLog("[ScreenCaptureService] Failed to convert image to PNG data")
-            isCapturing = false
+            endCapture()
             return
         }
 
@@ -558,6 +573,9 @@ class ScreenCaptureService: ObservableObject {
             copyToClipboard(screenshot)
         }
 
+        // Reset before opening the editor to prevent capture reentry during window creation.
+        endCapture()
+
         // Open the annotation editor
         // Pass the PNG data and metadata directly to avoid any reference issues
         openEditorDirectly(
@@ -568,7 +586,6 @@ class ScreenCaptureService: ObservableObject {
             captureType: type
         )
 
-        isCapturing = false
         NSLog("[ScreenCaptureService] completeCapture finished")
     }
 
@@ -593,7 +610,7 @@ class ScreenCaptureService: ObservableObject {
         )
 
         NSLog("[ScreenCaptureService] About to call showEditor")
-        AnnotationEditorWindowController.shared.showEditor(for: editorScreenshot) { updatedScreenshot in
+        AnnotationEditorWindowController.shared.showEditor(for: editorScreenshot, closeExisting: false) { updatedScreenshot in
             NSLog("[ScreenCaptureService] Save callback invoked")
             Task { @MainActor in
                 ScreenCaptureService.shared.saveToFile(updatedScreenshot)
@@ -604,6 +621,62 @@ class ScreenCaptureService: ObservableObject {
 
     // MARK: - Helpers
 
+    /// Height of the display whose top-left corner is the origin of CG global (top-down)
+    /// coordinates. CGWindowListCreateImage measures from the primary display, which AppKit
+    /// reports as the screen at origin (0, 0) — NSScreen.main is merely the focused screen
+    /// and moves with the user, so it must not be used for this conversion.
+    static var primaryScreenHeight: CGFloat {
+        (NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main)?.frame.height ?? 0
+    }
+
+    /// Converts an AppKit global screen frame into the CG top-down global frame.
+    static func cgFrame(for screen: NSScreen) -> CGRect {
+        CGRect(
+            x: screen.frame.minX,
+            y: primaryScreenHeight - screen.frame.maxY,
+            width: screen.frame.width,
+            height: screen.frame.height
+        )
+    }
+
+    private func beginCapture() -> Bool {
+        guard !isCapturing else { return false }
+        isCapturing = true
+        return true
+    }
+
+    private func endCapture() {
+        closeCaptureWindows()
+        isCapturing = false
+    }
+
+    /// Convert a top-down screen-local rect into CGWindowList's top-down global coordinates.
+    /// AppKit screen frames use a bottom-up origin, so the primary display height supplies the y-axis flip.
+    private func captureRect(for localRect: CGRect, on screen: NSScreen) -> CGRect {
+        let screenFrame = Self.cgFrame(for: screen)
+        return CGRect(
+            x: screenFrame.minX + localRect.minX,
+            y: screenFrame.minY + localRect.minY,
+            width: localRect.width,
+            height: localRect.height
+        )
+    }
+
+    private func hideApplicationWindowsForCapture() -> () -> Void {
+        let excluded = Set(captureWindows.map { ObjectIdentifier($0) })
+        var hidden: [(NSWindow, CGFloat)] = []
+        for window in NSApp.windows where window.isVisible && !excluded.contains(ObjectIdentifier(window)) && window.alphaValue > 0 {
+            hidden.append((window, window.alphaValue))
+            window.alphaValue = 0
+        }
+
+        return {
+            for (window, alpha) in hidden {
+                window.alphaValue = alpha
+            }
+        }
+    }
+
     private func closeCaptureWindows() {
         for window in captureWindows {
             window.close()
@@ -612,8 +685,7 @@ class ScreenCaptureService: ObservableObject {
     }
 
     private func cancelCapture() {
-        closeCaptureWindows()
-        isCapturing = false
+        endCapture()
     }
 
     private func getDefaultSaveURL() -> URL {

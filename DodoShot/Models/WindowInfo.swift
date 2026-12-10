@@ -10,6 +10,7 @@ struct WindowInfo: Identifiable {
     let ownerName: String?
     let ownerPID: pid_t
     let bundleIdentifier: String?
+    let layer: Int
 
     init?(from dict: [String: Any]) {
         guard let windowID = dict[kCGWindowNumber as String] as? CGWindowID,
@@ -27,6 +28,7 @@ struct WindowInfo: Identifiable {
         self.title = dict[kCGWindowName as String] as? String
         self.ownerName = dict[kCGWindowOwnerName as String] as? String
         self.ownerPID = dict[kCGWindowOwnerPID as String] as? pid_t ?? 0
+        self.layer = dict[kCGWindowLayer as String] as? Int ?? 0
 
         // Try to get bundle identifier from PID
         if let app = NSRunningApplication(processIdentifier: ownerPID) {
@@ -50,11 +52,13 @@ struct WindowInfo: Identifiable {
 
         return windowList.compactMap { WindowInfo(from: $0) }
             .filter { window in
-                // Filter out small windows, our own app, and system processes
-                window.frame.width > 100 &&
-                window.frame.height > 100 &&
+                // Exclude nonstandard layers, tiny windows, our app, and system processes.
+                // Fullscreen app windows remain eligible because their layer is normally 0.
+                window.layer == 0 &&
+                window.frame.width >= 80 &&
+                window.frame.height >= 80 &&
                 window.bundleIdentifier != myBundleID &&
-                window.ownerName != nil &&
+                !(window.ownerName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                 !excludedOwners.contains(window.ownerName ?? "") &&
                 !excludedBundleIDs.contains(window.bundleIdentifier ?? "")
             }

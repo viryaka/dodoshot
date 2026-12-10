@@ -3,16 +3,36 @@ import AppKit
 
 struct WindowSelectionView: View {
     let windows: [WindowInfo]
+    let screen: NSScreen
     let onSelect: (WindowInfo) -> Void
     let onCancel: () -> Void
     var title: String = L10n.WindowSelection.title + " • " + L10n.WindowSelection.escToCancel
 
     @State private var hoveredWindowID: CGWindowID?
 
+    private var screenBounds: CGRect {
+        CGRect(origin: .zero, size: screen.frame.size)
+    }
+
+    private func localFrame(for window: WindowInfo) -> CGRect {
+        // CGWindowBounds is global top-down (Y increases downward), while NSScreen.frame is
+        // global AppKit (Y increases upward). Convert the screen's top edge once, then subtract
+        // it from the CG window Y. Negative X screen origins are handled by subtracting minX.
+        let mainScreenHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? NSScreen.main?.frame.height ?? 0
+        let screenTopDownY = mainScreenHeight - screen.frame.maxY
+        return CGRect(
+            x: window.frame.minX - screen.frame.minX,
+            y: window.frame.minY - screenTopDownY,
+            width: window.frame.width,
+            height: window.frame.height
+        )
+    }
+
     var body: some View {
         ZStack {
             // Dark overlay
-            Color.black.opacity(0.5)
+            Color.black.opacity(0.4)
                 .ignoresSafeArea()
 
             // Instructions
@@ -23,9 +43,10 @@ struct WindowSelectionView: View {
             }
 
             // Window highlights
-            ForEach(windows, id: \.windowID) { window in
+            ForEach(windows.reversed().filter { localFrame(for: $0).intersects(screenBounds) }, id: \.windowID) { window in
                 WindowHighlight(
                     window: window,
+                    windowFrame: localFrame(for: window).intersection(screenBounds),
                     isHovered: hoveredWindowID == window.windowID,
                     onHover: { isHovered in
                         hoveredWindowID = isHovered ? window.windowID : nil
@@ -45,21 +66,13 @@ struct WindowSelectionView: View {
 // MARK: - Window Highlight
 struct WindowHighlight: View {
     let window: WindowInfo
+    let windowFrame: CGRect
     let isHovered: Bool
     let onHover: (Bool) -> Void
     let onSelect: () -> Void
 
     var body: some View {
-        GeometryReader { geometry in
-            let screenFrame = NSScreen.main?.frame ?? .zero
-            let windowFrame = CGRect(
-                x: window.frame.origin.x,
-                y: screenFrame.height - window.frame.origin.y - window.frame.height,
-                width: window.frame.width,
-                height: window.frame.height
-            )
-
-            ZStack {
+        ZStack {
                 // Window frame highlight
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(
@@ -83,6 +96,7 @@ struct WindowHighlight: View {
                 }
             }
             .frame(width: windowFrame.width, height: windowFrame.height)
+            .contentShape(Rectangle())
             .position(x: windowFrame.midX, y: windowFrame.midY)
             .onHover { hovering in
                 withAnimation(.easeInOut(duration: 0.15)) {
@@ -92,7 +106,6 @@ struct WindowHighlight: View {
             .onTapGesture {
                 onSelect()
             }
-        }
     }
 }
 

@@ -48,19 +48,23 @@ struct WindowInfo: Identifiable {
 
         // System processes to exclude from window capture
         let excludedOwners = ["Dock", "Window Server", "SystemUIServer", "Spotlight"]
-        let excludedBundleIDs = ["com.apple.dock", "com.apple.WindowServer", "com.apple.systemuiserver", "com.apple.Spotlight"]
-
+        let excludedBundleIDs = [
+            "com.apple.dock", "com.apple.WindowServer", "com.apple.systemuiserver",
+            "com.apple.Spotlight", "com.apple.WindowManager", "com.apple.controlcenter"
+        ]
         return windowList.compactMap { WindowInfo(from: $0) }
             .filter { window in
-                // Exclude nonstandard layers, tiny windows, our app, and system processes.
-                // Fullscreen app windows remain eligible because their layer is normally 0.
-                window.layer == 0 &&
-                window.frame.width >= 80 &&
-                window.frame.height >= 80 &&
-                window.bundleIdentifier != myBundleID &&
-                !(window.ownerName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                !excludedOwners.contains(window.ownerName ?? "") &&
-                !excludedBundleIDs.contains(window.bundleIdentifier ?? "")
+                let ownerName = (window.ownerName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+                // Known system chrome only. Do not filter on titles or size: a fullscreen
+                // Safari/VS Code/terminal window is a legitimate capture target.
+                return window.layer == 0 &&
+                    window.frame.width >= 80 &&
+                    window.frame.height >= 80 &&
+                    window.bundleIdentifier != myBundleID &&
+                    !ownerName.isEmpty &&
+                    !excludedOwners.contains(ownerName) &&
+                    !excludedBundleIDs.contains(window.bundleIdentifier ?? "")
             }
     }
 }

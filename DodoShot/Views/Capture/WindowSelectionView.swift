@@ -9,6 +9,7 @@ struct WindowSelectionView: View {
     var title: String = L10n.WindowSelection.title + " • " + L10n.WindowSelection.escToCancel
 
     @State private var hoveredWindowID: CGWindowID?
+    @State private var selectionListFrame: CGRect = .zero
 
     private var screenBounds: CGRect {
         CGRect(origin: .zero, size: screen.frame.size)
@@ -29,37 +30,169 @@ struct WindowSelectionView: View {
         )
     }
 
+    private var visibleWindows: [WindowInfo] {
+        windows.filter { localFrame(for: $0).intersects(screenBounds) }
+    }
+
+    private func window(at point: CGPoint) -> WindowInfo? {
+        guard !selectionListFrame.contains(point) else { return nil }
+
+        // Use one centralized front-to-back hit test for hover and click. The interior of a
+        // window is intentionally transparent to hit testing; only its 8pt border ring matches.
+        for candidate in windows {
+            let frame = localFrame(for: candidate).intersection(screenBounds)
+            guard frame.contains(point) else { continue }
+            let inner = frame.insetBy(dx: 8, dy: 8)
+            if inner.isEmpty || !inner.contains(point) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
     var body: some View {
-        ZStack {
-            // Dark overlay
+        ZStack(alignment: .bottom) {
             Color.black.opacity(0.4)
                 .ignoresSafeArea()
 
-            // Instructions
             VStack {
                 InstructionBadge(text: title)
                     .padding(.top, 60)
                 Spacer()
             }
+            .allowsHitTesting(false)
 
-            // Window highlights
-            ForEach(windows.reversed().filter { localFrame(for: $0).intersects(screenBounds) }, id: \.windowID) { window in
+            // CGWindowList order is front-to-back. Draw back windows first so an active
+            // border can be elevated without a full-window hit target blocking others.
+            ForEach(visibleWindows.reversed(), id: \.windowID) { window in
                 WindowHighlight(
                     window: window,
                     windowFrame: localFrame(for: window).intersection(screenBounds),
-                    isHovered: hoveredWindowID == window.windowID,
-                    onHover: { isHovered in
-                        hoveredWindowID = isHovered ? window.windowID : nil
-                    },
-                    onSelect: {
-                        onSelect(window)
-                    }
+                    isHovered: hoveredWindowID == window.windowID
                 )
+                .zIndex(hoveredWindowID == window.windowID ? 2 : 0)
+            }
+
+            WindowSelectionList(
+                windows: visibleWindows,
+                hoveredWindowID: $hoveredWindowID,
+                onSelect: onSelect
+            )
+            .padding(.horizontal, 20)
+            .padding(.bottom, 20)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: WindowSelectionListFrameKey.self, value: proxy.frame(in: .named("window-selection")))
+                }
+            }
+            .zIndex(10)
+        }
+        .coordinateSpace(name: "window-selection")
+        .onPreferenceChange(WindowSelectionListFrameKey.self) { selectionListFrame = $0 }
+        .onContinuousHover(coordinateSpace: .named("window-selection")) { phase in
+            switch phase {
+            case .active(let point):
+                // List rows manage their own hover state. Ignore the whole list rectangle here
+                // so the parent monitor cannot clear a row highlight or select a window behind it.
+                if !selectionListFrame.contains(point) {
+                    hoveredWindowID = window(at: point)?.windowID
+                }
+            case .ended:
+                hoveredWindowID = nil
             }
         }
-        .background(
-            KeyEventHandler(onEscape: onCancel)
-        )
+        .onTapGesture(coordinateSpace: .named("window-selection")) { point in
+            if let selected = window(at: point) {
+                onSelect(selected)
+            }
+        }
+        .background(KeyEventHandler(onEscape: onCancel))
+    }
+}
+
+// MARK: - Selection List Frame
+private struct WindowSelectionListFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if !next.isEmpty {
+            value = next
+        }
+    }
+}
+
+// MARK: - Window Selection List
+private struct WindowSelectionList: View {
+    let windows: [WindowInfo]
+    @Binding var hoveredWindowID: CGWindowID?
+    let onSelect: (WindowInfo) -> Void
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 4) {
+                ForEach(windows, id: \.windowID) { window in
+                    Button {
+                        onSelect(window)
+                    } label: {
+                        WindowSelectionRow(window: window)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        if hovering {
+                            hoveredWindowID = window.windowID
+                        } else if hoveredWindowID == window.windowID {
+                            hoveredWindowID = nil
+                        }
+                    }
+                }
+            }
+            .padding(8)
+        }
+        .frame(maxWidth: 440)
+        .frame(maxHeight: 8 * 52)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.25), lineWidth: 1))
+        .contentShape(Rectangle())
+    }
+}
+
+private struct WindowSelectionRow: View {
+    let window: WindowInfo
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let bundleID = window.bundleIdentifier,
+               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                AsyncAppIcon(appURL: appURL)
+                    .frame(width: 24, height: 24)
+            } else {
+                Image(systemName: "macwindow")
+                    .frame(width: 24, height: 24)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(window.ownerName ?? "Unknown")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Text((window.title?.isEmpty == false ? window.title : nil) ?? "Untitled")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Text("\\(Int(window.frame.width)) × \\(Int(window.frame.height))")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.001))
     }
 }
 
@@ -68,44 +201,31 @@ struct WindowHighlight: View {
     let window: WindowInfo
     let windowFrame: CGRect
     let isHovered: Bool
-    let onHover: (Bool) -> Void
-    let onSelect: () -> Void
 
     var body: some View {
         ZStack {
-                // Window frame highlight
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(
-                        isHovered ?
-                            LinearGradient(colors: [.blue, .purple], startPoint: .topLeading, endPoint: .bottomTrailing) :
-                            LinearGradient(colors: [.white.opacity(0.3)], startPoint: .top, endPoint: .bottom),
-                        lineWidth: isHovered ? 3 : 1
-                    )
-                    .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(isHovered ? Color.blue.opacity(0.1) : Color.clear)
-                    )
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(
+                    isHovered ?
+                        LinearGradient(colors: [.blue, .purple], startPoint: .topLeading, endPoint: .bottomTrailing) :
+                        LinearGradient(colors: [.white.opacity(0.3)], startPoint: .top, endPoint: .bottom),
+                    lineWidth: isHovered ? 3 : 1
+                )
 
-                // App name label when hovered
-                if isHovered {
-                    VStack {
-                        WindowInfoBadge(window: window)
-                            .padding(.top, 8)
-                        Spacer()
-                    }
+            if isHovered {
+                VStack {
+                    WindowInfoBadge(window: window)
+                        .padding(.top, 8)
+                    Spacer()
                 }
+                .allowsHitTesting(false)
             }
-            .frame(width: windowFrame.width, height: windowFrame.height)
-            .contentShape(Rectangle())
-            .position(x: windowFrame.midX, y: windowFrame.midY)
-            .onHover { hovering in
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    onHover(hovering)
-                }
-            }
-            .onTapGesture {
-                onSelect()
-            }
+        }
+        .frame(width: windowFrame.width, height: windowFrame.height)
+        // Drawing only: hover and click are resolved once by WindowSelectionView.window(at:)
+        // so a window's interior never steals the pointer from the borders behind it.
+        .allowsHitTesting(false)
+        .position(x: windowFrame.midX, y: windowFrame.midY)
     }
 }
 
